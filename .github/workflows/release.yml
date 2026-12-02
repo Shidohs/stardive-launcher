@@ -82,13 +82,23 @@ jobs:
             "[Desktop Entry]" \
             "Name=Mongil: Star Dive Launcher" \
             "Comment=Native Linux Launcher & Downloader for Mongil: Star Dive" \
-            "Exec=/usr/bin/stardive-launcher" \
+            "Exec=/usr/bin/stardive-launcher %u" \
             "Icon=stardive-launcher" \
             "Terminal=false" \
             "Type=Application" \
             "Categories=Game;" \
+            "MimeType=x-scheme-handler/nmmonster2;" \
             "Keywords=mongil;star;dive;stardive;netmarble;gacha;" \
             > "$STAGING/usr/share/applications/stardive-launcher.desktop"
+
+          printf "%s\n" \
+            "#!/bin/sh" \
+            "set -e" \
+            "if command -v update-desktop-database >/dev/null 2>&1; then" \
+            "  update-desktop-database -q /usr/share/applications || true" \
+            "fi" \
+            > "$STAGING/DEBIAN/postinst"
+          chmod 755 "$STAGING/DEBIAN/postinst"
 
           printf "%s\n" \
             "Package: stardive-launcher" \

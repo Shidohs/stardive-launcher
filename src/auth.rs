@@ -8,6 +8,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+pub const DEFAULT_AUTH_PORT: u16 = 55000;
 const NM_API_BASE: &str = "https://apis.netmarble.com/cpplauncher/api/external";
 pub const NM_CLIENT_ID: &str = "mq5RG0PGw6ipw35A";
 const NM_LAUNCHER_CH: &str = "ypWjRL2aNi";
@@ -72,6 +73,89 @@ pub struct GameProfileData {
 pub struct AuthManager;
 
 impl AuthManager {
+    fn apply_auth_param(
+        key: &str,
+        val: &str,
+        access_token: &mut String,
+        refresh_token: &mut Option<String>,
+        netmarble_id: &mut Option<String>,
+    ) {
+        let clean_v = val.split('#').next().unwrap_or(val).trim();
+        if clean_v.is_empty() {
+            return;
+        }
+        match key {
+            "accessToken" | "access_token" | "launcher_token" | "launcherToken" | "token"
+                if access_token.is_empty() =>
+            {
+                *access_token = clean_v.to_string();
+            }
+            "refreshToken" | "refresh_token" if refresh_token.is_none() => {
+                *refresh_token = Some(clean_v.to_string());
+            }
+            "netmarbleId" | "netmarble_id" if netmarble_id.is_none() => {
+                *netmarble_id = Some(clean_v.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    pub fn is_supported_auth_callback_uri(raw: &str) -> bool {
+        let lower = raw.trim().to_ascii_lowercase();
+        lower.starts_with("nmmonster2://")
+            || lower.starts_with("http://127.0.0.1:")
+            || lower.starts_with("http://localhost:")
+    }
+
+    pub async fn forward_auth_uri_to_listener(port: u16, raw_uri: &str) -> Result<bool> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let trimmed = raw_uri.trim();
+        let query = tauri::Url::parse(trimmed)
+            .ok()
+            .and_then(|u| u.query().map(str::to_string))
+            .or_else(|| trimmed.split_once('?').map(|(_, q)| q.to_string()))
+            .unwrap_or_default();
+
+        if query.is_empty()
+            || (!query.contains("accessToken")
+                && !query.contains("access_token")
+                && !query.contains("launcher_token")
+                && !query.contains("launcherToken"))
+        {
+            return Ok(false);
+        }
+
+        let addr = format!("127.0.0.1:{}", port);
+        let Ok(Ok(mut stream)) = tokio::time::timeout(
+            std::time::Duration::from_millis(1200),
+            tokio::net::TcpStream::connect(&addr),
+        )
+        .await
+        else {
+            return Ok(false);
+        };
+
+        let req = format!(
+            "GET /redirectLauncher?{} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            query, addr
+        );
+        stream.write_all(req.as_bytes()).await?;
+        stream.flush().await?;
+
+        let mut resp = [0u8; 64];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_millis(1500),
+            stream.read(&mut resp),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or(0);
+        let head = String::from_utf8_lossy(&resp[..n]);
+        Ok(head.contains("200 OK"))
+    }
+
     pub fn auth_file_path() -> PathBuf {
         let config_dir = crate::config::LauncherConfig::app_config_dir();
         let _ = fs::create_dir_all(&config_dir);
@@ -351,6 +435,20 @@ impl AuthManager {
 
         // Caso 2: URL con query string (nmmonster2://, http://, https://, /redirectLauncher?...) o query string directa
         if access_token.is_empty() {
+            if let Ok(parsed_url) = tauri::Url::parse(trimmed) {
+                for (k, v) in parsed_url.query_pairs() {
+                    Self::apply_auth_param(
+                        &k,
+                        &v,
+                        &mut access_token,
+                        &mut refresh_token,
+                        &mut netmarble_id,
+                    );
+                }
+            }
+        }
+
+        if access_token.is_empty() {
             let qs = if let Some(pos) = trimmed.find('?') {
                 &trimmed[pos + 1..]
             } else if trimmed.contains('=')
@@ -366,18 +464,13 @@ impl AuthManager {
             if !clean_qs.is_empty() {
                 for pair in clean_qs.split('&') {
                     if let Some((k, v)) = pair.split_once('=') {
-                        let clean_v = v.split('#').next().unwrap_or(v);
-                        match k {
-                            "accessToken" | "access_token" | "launcher_token" | "launcherToken"
-                            | "token" => access_token = clean_v.to_string(),
-                            "refreshToken" | "refresh_token" => {
-                                refresh_token = Some(clean_v.to_string())
-                            }
-                            "netmarbleId" | "netmarble_id" => {
-                                netmarble_id = Some(clean_v.to_string())
-                            }
-                            _ => {}
-                        }
+                        Self::apply_auth_param(
+                            k,
+                            v,
+                            &mut access_token,
+                            &mut refresh_token,
+                            &mut netmarble_id,
+                        );
                     }
                 }
             }
@@ -580,19 +673,19 @@ impl AuthManager {
         (String::new(), 0)
     }
 
-    /// Construye la URL oficial de SSO de Netmarble Members (NM) para abrir en el navegador
-    pub fn build_auth_url(channel: &str, port: u16, lang: &str) -> String {
+    /// Construye la URL oficial de SSO de Netmarble Members (NM).
+    ///
+    /// Omite `redirectUrl=http://127.0.0.1:...` porque Netmarble v19+ restringe
+    /// `REDIRECT_ALLOWED_HOSTS` a `netmarble.com,inven.co.kr` y rechaza `127.0.0.1`
+    /// silenciosamente (`redirect_url_not_allowed_host`). En su lugar activa `nmDeviceKey`
+    /// sobre `webViewType=web` para conservar Google/Correo y disparar `nmmonster2://`.
+    pub fn build_auth_url(channel: &str, lang: &str) -> String {
         let device_key = Self::get_or_create_device_key();
-        Self::build_auth_url_with_device_key(channel, port, lang, &device_key)
+        Self::build_auth_url_with_device_key(channel, lang, &device_key)
     }
 
     /// Variante pura sin efectos secundarios en disco (útil para pruebas unitarias)
-    pub fn build_auth_url_with_device_key(
-        channel: &str,
-        port: u16,
-        lang: &str,
-        device_key: &str,
-    ) -> String {
+    pub fn build_auth_url_with_device_key(channel: &str, lang: &str, device_key: &str) -> String {
         let language = match lang {
             "es" | "es_ES" | "es-ES" => "es",
             "en" | "en_US" | "en-US" => "en",
@@ -602,8 +695,6 @@ impl AuthManager {
             _ => "es",
         };
 
-        let redirect_url = format!("http%3A%2F%2F127.0.0.1%3A{}%2FredirectLauncher", port);
-
         let idp_param = match channel {
             "google" => "&idpType=google",
             "apple" => "&idpType=apple",
@@ -611,8 +702,8 @@ impl AuthManager {
         };
 
         format!(
-            "https://members.netmarble.com/auth?clientId={}&countryCode=US&language={}&osType=PC&webViewType=web&authType=signin&deviceKey={}_{}&showImageBanner=N&gameCode={}&forceCheckIdentity=N&redirectUrl={}&supportFeature=redirectParams%7CaccessToken{}",
-            NM_CLIENT_ID, language, device_key, GAME_CODE, GAME_CODE, redirect_url, idp_param
+            "https://members.netmarble.com/auth?clientId={}&countryCode=US&language={}&osType=PC&webViewType=web&authType=signin&deviceKey={}_{}&nmDeviceKey={}&showImageBanner=N&gameCode={}&forceCheckIdentity=N&supportFeature=redirectParams%7CaccessToken{}",
+            NM_CLIENT_ID, language, device_key, GAME_CODE, device_key, GAME_CODE, idp_param
         )
     }
 
@@ -635,19 +726,23 @@ impl AuthManager {
             || origin.starts_with("http://localhost")
     }
 
+    fn bind_reusable_loopback_listener(port: u16) -> Result<TcpListener> {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.set_reuseaddr(true)?;
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{}", port).parse()?;
+        socket.bind(addr)?;
+        Ok(socket.listen(16)?)
+    }
+
     /// Inicia el servidor HTTP / WebSocket en 127.0.0.1:port para esperar el callback del navegador
     pub async fn listen_for_auth_callback(
         port: u16,
         cancel_notify: Arc<tokio::sync::Notify>,
         persist: bool,
     ) -> Result<(u16, tokio::sync::oneshot::Receiver<AuthSession>)> {
-        let addr = format!("127.0.0.1:{}", port);
-        let listener = match TcpListener::bind(&addr).await {
+        let listener = match Self::bind_reusable_loopback_listener(port) {
             Ok(l) => l,
-            Err(_) => {
-                let fallback = TcpListener::bind("127.0.0.1:0").await?;
-                fallback
-            }
+            Err(_) => TcpListener::bind("127.0.0.1:0").await?,
         };
 
         let bound_port = listener.local_addr()?.port();
@@ -891,20 +986,20 @@ WINE REGISTRY Version 2
     }
 
     #[test]
-    fn build_auth_url_incluye_web_redirect_y_soporte_token() {
-        let url = AuthManager::build_auth_url_with_device_key(
-            "google",
-            55000,
-            "es",
-            "test-device-key-isolated",
-        );
+    fn build_auth_url_usa_nmdevicekey_y_evita_redirect_bloqueado_a_loopback() {
+        let url =
+            AuthManager::build_auth_url_with_device_key("google", "es", "test-device-key-isolated");
         assert!(
             url.contains("webViewType=web"),
-            "Debe usar webViewType=web para redirección estándar de navegador"
+            "Debe usar webViewType=web para soportar Correo y Google"
         );
         assert!(
-            url.contains("redirectUrl=http%3A%2F%2F127.0.0.1%3A55000%2FredirectLauncher"),
-            "Debe tener redirectUrl a localhost"
+            url.contains("nmDeviceKey=test-device-key-isolated"),
+            "Debe enviar nmDeviceKey para habilitar respuesta profunda nmmonster2://"
+        );
+        assert!(
+            !url.contains("redirectUrl="),
+            "No debe enviar redirectUrl a 127.0.0.1 porque Netmarble bloquea el host"
         );
         assert!(
             url.contains("supportFeature=redirectParams%7CaccessToken"),
@@ -914,6 +1009,41 @@ WINE REGISTRY Version 2
             url.contains("idpType=google"),
             "Debe enviar idpType=google para Google SSO"
         );
+    }
+
+    #[test]
+    fn is_supported_auth_callback_uri_acepta_solo_nmmonster2_o_loopback() {
+        assert!(AuthManager::is_supported_auth_callback_uri(
+            "nmmonster2://nmidprovider/result?accessToken=abc"
+        ));
+        assert!(AuthManager::is_supported_auth_callback_uri(
+            "http://127.0.0.1:55000/redirectLauncher?accessToken=abc"
+        ));
+        assert!(!AuthManager::is_supported_auth_callback_uri(
+            "https://evil.example.com/callback"
+        ));
+        assert!(!AuthManager::is_supported_auth_callback_uri(
+            "javascript:alert(1)"
+        ));
+    }
+
+    #[tokio::test]
+    async fn forward_auth_uri_reenvia_nmmonster2_al_listener_local() {
+        let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
+        let listener = AuthManager::bind_reusable_loopback_listener(0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let (bound_port, _rx) = AuthManager::listen_for_auth_callback(port, cancel.clone(), false)
+            .await
+            .unwrap();
+        let deep_link =
+            "nmmonster2://nmidprovider/result?channelKey=mailUserKey&accessToken=dummy_short";
+        let forwarded = AuthManager::forward_auth_uri_to_listener(bound_port, deep_link)
+            .await
+            .unwrap();
+        assert!(forwarded);
+        cancel.notify_waiters();
     }
 
     #[tokio::test]

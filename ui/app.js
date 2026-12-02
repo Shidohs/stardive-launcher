@@ -211,6 +211,9 @@ function setupTauriListeners() {
       closeAuthModal();
       await refreshStatus();
     } else if (data && !data.success) {
+      if (data.cancelled) {
+        return;
+      }
       document.getElementById("auth-select-view").style.display = "block";
       document.getElementById("auth-waiting-view").style.display = "none";
       showAuthFeedback("Error al autenticar: " + (data.error || "Desconocido"), "error");

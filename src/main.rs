@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 use tokio::sync::mpsc;
 
 #[derive(Parser, Debug)]
@@ -41,6 +41,30 @@ struct Cli {
     /// Actualiza la configuración de Lutris existente
     #[arg(long)]
     update_lutris: bool,
+
+    /// URI de callback (nmmonster2://...) enviado por el navegador externo
+    #[arg(value_name = "AUTH_URI")]
+    auth_uri: Option<String>,
+}
+
+#[derive(Clone)]
+struct AuthCancelHandle {
+    notify: Arc<tokio::sync::Notify>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl AuthCancelHandle {
+    fn new() -> Self {
+        Self {
+            notify: Arc::new(tokio::sync::Notify::new()),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
 }
 
 #[derive(Clone)]
@@ -49,7 +73,7 @@ pub struct AppState {
     is_downloading: Arc<AtomicBool>,
     is_playing: Arc<AtomicBool>,
     ephemeral_session: Arc<Mutex<Option<auth::AuthSession>>>,
-    auth_cancel: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
+    auth_cancel: Arc<Mutex<Option<AuthCancelHandle>>>,
 }
 
 impl Default for AppState {
@@ -588,12 +612,94 @@ fn clear_logs() -> Result<(), String> {
     std::fs::write(config.log_file_path(), "").map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-fn cancel_auth_flow(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    let mut guard = state.auth_cancel.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(notify) = guard.take() {
-        notify.notify_waiters();
+const AUTH_WEBVIEW_LABEL: &str = "netmarble-auth";
+
+fn close_auth_webview(app_handle: &tauri::AppHandle) {
+    if let Some(window) = app_handle.get_webview_window(AUTH_WEBVIEW_LABEL) {
+        let _ = window.close();
     }
+}
+
+fn emit_auth_success(
+    app_handle: &tauri::AppHandle,
+    ephemeral_lock: &Arc<Mutex<Option<auth::AuthSession>>>,
+    session: auth::AuthSession,
+    persist: bool,
+) {
+    println!(
+        "✓ Sesión oficial Netmarble NM recibida para {}",
+        session.profile_name
+    );
+    let status = auth::AuthManager::status_from_session(&session);
+    let profile_name = session.profile_name.clone();
+    if persist {
+        *ephemeral_lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    } else {
+        *ephemeral_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
+    }
+    let _ = app_handle.emit(
+        "auth-status-changed",
+        serde_json::json!({
+            "success": true,
+            "status": status,
+            "profile_name": profile_name
+        }),
+    );
+}
+
+fn spawn_auth_webview(
+    app_handle: &tauri::AppHandle,
+    auth_url: &str,
+    callback_tx: mpsc::Sender<String>,
+    alive: Arc<AtomicBool>,
+) -> Result<()> {
+    close_auth_webview(app_handle);
+    let parsed_url = tauri::Url::parse(auth_url)?;
+    let nav_tx = callback_tx;
+    let window = tauri::WebviewWindowBuilder::new(
+        app_handle,
+        AUTH_WEBVIEW_LABEL,
+        tauri::WebviewUrl::External(parsed_url),
+    )
+    .title("Netmarble - Iniciar sesión")
+    .inner_size(500.0, 720.0)
+    .center()
+    .incognito(true)
+    .on_navigation(move |url| {
+        let raw = url.as_str();
+        if url.scheme() == "nmmonster2"
+            || raw.contains("accessToken=")
+            || raw.contains("access_token=")
+        {
+            let _ = nav_tx.try_send(raw.to_string());
+            return false;
+        }
+        matches!(url.scheme(), "https" | "http" | "about" | "data" | "blob")
+    })
+    .build()?;
+
+    let alive_flag = alive;
+    window.on_window_event(move |event| {
+        if matches!(
+            event,
+            tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. }
+        ) {
+            alive_flag.store(false, Ordering::Relaxed);
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn cancel_auth_flow(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let mut guard = state.auth_cancel.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(handle) = guard.take() {
+        handle.cancel();
+    }
+    close_auth_webview(&app_handle);
     Ok(())
 }
 
@@ -605,60 +711,149 @@ async fn start_auth_flow(
     remember: Option<bool>,
 ) -> Result<String, String> {
     let persist = remember.unwrap_or(true);
-    let cancel_notify = Arc::new(tokio::sync::Notify::new());
-    {
+    let cancel_handle = AuthCancelHandle::new();
+    let cancel_notify = cancel_handle.notify.clone();
+    let cancel_flag = cancel_handle.cancelled.clone();
+    let had_prev = {
         let mut guard = state.auth_cancel.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = guard.replace(cancel_notify.clone()) {
-            prev.notify_waiters();
+        if let Some(prev) = guard.replace(cancel_handle) {
+            prev.cancel();
+            true
+        } else {
+            false
         }
+    };
+    if had_prev {
+        // Permite que el listener previo libere el socket loopback antes de rebindear 55000.
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
 
-    let (port, rx) = auth::AuthManager::listen_for_auth_callback(55000, cancel_notify, persist)
-        .await
-        .map_err(|e| e.to_string())?;
+    let (_port, mut rx_listener) = auth::AuthManager::listen_for_auth_callback(
+        auth::DEFAULT_AUTH_PORT,
+        cancel_notify.clone(),
+        persist,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
-    let auth_url = auth::AuthManager::build_auth_url(&channel, port, "es");
-    println!("Abriendo Netmarble Members SSO en navegador: {}", auth_url);
+    let auth_url = auth::AuthManager::build_auth_url(&channel, "es");
+    println!("Abriendo Netmarble Members SSO: {}", auth_url);
 
-    let _ = std::process::Command::new("xdg-open")
-        .arg(&auth_url)
-        .spawn();
+    let (wv_tx, mut wv_rx) = mpsc::channel::<String>(8);
+    let wv_alive = Arc::new(AtomicBool::new(true));
+    let stop_polling = Arc::new(AtomicBool::new(false));
+
+    if let Err(err) = spawn_auth_webview(&app_handle, &auth_url, wv_tx.clone(), wv_alive.clone()) {
+        eprintln!(
+            "No se pudo abrir la ventana interna de Netmarble ({}); abriendo navegador externo...",
+            err
+        );
+        wv_alive.store(false, Ordering::Relaxed);
+        let _ = std::process::Command::new("xdg-open")
+            .arg(&auth_url)
+            .spawn();
+    } else {
+        let poll_app = app_handle.clone();
+        let poll_alive = wv_alive.clone();
+        let poll_stop = stop_polling.clone();
+        let poll_tx = wv_tx;
+        tokio::spawn(async move {
+            while !poll_stop.load(Ordering::Relaxed) && poll_alive.load(Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+                if poll_stop.load(Ordering::Relaxed) || !poll_alive.load(Ordering::Relaxed) {
+                    break;
+                }
+                let app_main = poll_app.clone();
+                let tx_main = poll_tx.clone();
+                let _ = poll_app.run_on_main_thread(move || {
+                    let Some(win) = app_main.get_webview_window(AUTH_WEBVIEW_LABEL) else {
+                        return;
+                    };
+                    let Ok(members_url) = tauri::Url::parse("https://members.netmarble.com/")
+                    else {
+                        return;
+                    };
+                    if let Ok(cookies) = win.cookies_for_url(members_url) {
+                        if let Some(tok) = cookies.into_iter().find(|c| c.name() == "accessToken") {
+                            let val = tok.value().trim();
+                            if val.len() >= 20 {
+                                let _ = tx_main.try_send(val.to_string());
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
 
     let app_handle_clone = app_handle.clone();
     let ephemeral_lock = state.ephemeral_session.clone();
+    let coord_stop = stop_polling;
+    let coord_cancel = cancel_notify;
+    let coord_cancelled = cancel_flag;
 
     tokio::spawn(async move {
-        match rx.await {
-            Ok(session) => {
-                println!(
-                    "✓ Sesión oficial Netmarble NM recibida para {}",
-                    session.profile_name
-                );
-                let status = auth::AuthManager::status_from_session(&session);
-                let profile_name = session.profile_name.clone();
-                if persist {
-                    *ephemeral_lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                } else {
-                    *ephemeral_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
+        let mut last_candidate = String::new();
+        loop {
+            tokio::select! {
+                _ = coord_cancel.notified() => {
+                    coord_stop.store(true, Ordering::Relaxed);
+                    close_auth_webview(&app_handle_clone);
+                    let _ = app_handle_clone.emit(
+                        "auth-status-changed",
+                        serde_json::json!({
+                            "success": false,
+                            "cancelled": true,
+                            "error": "Inicio de sesión cancelado."
+                        }),
+                    );
+                    break;
                 }
-                let _ = app_handle_clone.emit(
-                    "auth-status-changed",
-                    serde_json::json!({
-                        "success": true,
-                        "status": status,
-                        "profile_name": profile_name
-                    }),
-                );
-            }
-            Err(_) => {
-                eprintln!("Listener de autenticación cerrado o expirado.");
-                let _ = app_handle_clone.emit(
-                    "auth-status-changed",
-                    serde_json::json!({
-                        "success": false,
-                        "error": "Cancelado o timeout superado."
-                    }),
-                );
+                res = &mut rx_listener => {
+                    coord_stop.store(true, Ordering::Relaxed);
+                    close_auth_webview(&app_handle_clone);
+                    match res {
+                        Ok(session) => {
+                            emit_auth_success(&app_handle_clone, &ephemeral_lock, session, persist);
+                        }
+                        Err(_) => {
+                            let cancelled = coord_cancelled.load(Ordering::Acquire);
+                            if !cancelled {
+                                eprintln!("Listener de autenticación cerrado o expirado.");
+                            }
+                            let _ = app_handle_clone.emit(
+                                "auth-status-changed",
+                                serde_json::json!({
+                                    "success": false,
+                                    "cancelled": cancelled,
+                                    "error": "Timeout superado."
+                                }),
+                            );
+                        }
+                    }
+                    break;
+                }
+                maybe_raw = wv_rx.recv() => {
+                    let Some(raw) = maybe_raw else {
+                        continue;
+                    };
+                    if raw == last_candidate {
+                        continue;
+                    }
+                    last_candidate = raw.clone();
+                    match auth::AuthManager::process_auth_result_with_persist(&raw, persist).await {
+                        Ok(session) => {
+                            coord_stop.store(true, Ordering::Relaxed);
+                            close_auth_webview(&app_handle_clone);
+                            coord_cancel.notify_waiters();
+                            emit_auth_success(&app_handle_clone, &ephemeral_lock, session, persist);
+                            break;
+                        }
+                        Err(err) => {
+                            eprintln!("Callback de Netmarble en WebView no aceptado aún: {}", err);
+                        }
+                    }
+                }
             }
         }
     });
@@ -894,8 +1089,33 @@ async fn get_background_media(
 // MAIN ENTRY POINT (CLI & GUI)
 // ------------------------------------------------------------
 
+fn handle_auth_uri_callback(uri: &str) -> Result<()> {
+    if !auth::AuthManager::is_supported_auth_callback_uri(uri) {
+        anyhow::bail!("URI de autenticación no soportado: {}", uri);
+    }
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async {
+        if auth::AuthManager::forward_auth_uri_to_listener(auth::DEFAULT_AUTH_PORT, uri)
+            .await
+            .unwrap_or(false)
+        {
+            println!(
+                "✓ Sesión reenviada al launcher activo en puerto {}.",
+                auth::DEFAULT_AUTH_PORT
+            );
+            return Ok(());
+        }
+        let session = auth::AuthManager::process_auth_result_with_persist(uri, true).await?;
+        println!("✓ Sesión guardada para {}.", session.profile_name);
+        Ok(())
+    })
+}
+
 fn main() -> Result<()> {
     let args = Cli::parse();
+    if let Some(auth_uri) = args.auth_uri.as_deref() {
+        return handle_auth_uri_callback(auth_uri);
+    }
     let config = LauncherConfig::load()?;
 
     if args.status {
@@ -1185,8 +1405,22 @@ fn update_lutris_config(config: &LauncherConfig) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{read_log_tail, validate_external_url};
+    use super::{read_log_tail, validate_external_url, Cli};
+    use clap::Parser;
     use std::fs;
+
+    #[test]
+    fn cli_acepta_uri_deep_link_netmarble() {
+        let cli = Cli::try_parse_from([
+            "stardive-launcher",
+            "nmmonster2://nmidprovider/result?channelKey=mailUserKey&accessToken=testtoken",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.auth_uri.as_deref(),
+            Some("nmmonster2://nmidprovider/result?channelKey=mailUserKey&accessToken=testtoken")
+        );
+    }
 
     #[test]
     fn validate_external_url_permite_solo_http_https() {

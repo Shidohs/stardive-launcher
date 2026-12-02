@@ -1,9 +1,10 @@
 [Desktop Entry]
 Name=Mongil: Star Dive Launcher
 Comment=Native Linux Launcher & Downloader for Mongil: Star Dive
-Exec=stardive-launcher
+Exec=stardive-launcher %u
 Icon=stardive-launcher
 Terminal=false
 Type=Application
 Categories=Game;
+MimeType=x-scheme-handler/nmmonster2;
 Keywords=mongil;star;dive;stardive;netmarble;

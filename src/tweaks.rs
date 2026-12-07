@@ -76,9 +76,81 @@ impl SystemTweaks {
             }
         }
 
+        let steam_common_dirs = [
+            home.join(".local")
+                .join("share")
+                .join("Steam")
+                .join("steamapps")
+                .join("common"),
+            home.join(".steam")
+                .join("steam")
+                .join("steamapps")
+                .join("common"),
+        ];
+
+        for dir in &steam_common_dirs {
+            let canonical_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+            if let Ok(entries) = fs::read_dir(&canonical_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let canonical_path = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    let is_proton_name = canonical_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("Proton"));
+                    if canonical_path.is_dir()
+                        && is_proton_name
+                        && canonical_path.join("proton").exists()
+                        && seen.insert(canonical_path.clone())
+                    {
+                        runners.push(canonical_path);
+                    }
+                }
+            }
+        }
+
         runners.sort();
         runners.dedup();
         runners
+    }
+
+    /// Select the best available Proton/Wine runner (preferring newest GE-Proton, then Proton).
+    pub fn select_best_proton_runner(runners: &[PathBuf]) -> Option<PathBuf> {
+        fn runner_rank(path: &Path) -> (u8, Vec<u32>, String) {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            let lower = name.to_ascii_lowercase();
+            let has_proton = path.join("proton").exists();
+            let tier = if has_proton && lower.starts_with("ge-proton") {
+                3
+            } else if has_proton && lower.starts_with("proton") {
+                2
+            } else if has_proton {
+                1
+            } else {
+                0
+            };
+            let version_nums: Vec<u32> = name
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| s.parse::<u32>().ok())
+                .collect();
+            (tier, version_nums, lower)
+        }
+
+        runners
+            .iter()
+            .max_by(|a, b| runner_rank(a).cmp(&runner_rank(b)))
+            .cloned()
+    }
+
+    /// Return the preferred installed Proton runner on the system, if any.
+    pub fn preferred_proton_runner() -> Option<PathBuf> {
+        let runners = Self::detect_proton_runners();
+        Self::select_best_proton_runner(&runners)
     }
 
     /// Check if gamemoderun is installed
@@ -317,5 +389,26 @@ mod tests {
         let pos_scalability = patched.find("[ScalabilityGroups]").unwrap();
         assert!(pos_fps < pos_scalability);
         assert!(pos_vsync < pos_scalability);
+    }
+
+    #[test]
+    fn select_best_proton_runner_prioritizes_newest_ge_proton() {
+        let base = std::env::temp_dir().join(format!("stardive_proton_sel_{}", std::process::id()));
+        let old_ge = base.join("GE-Proton9-27");
+        let new_ge = base.join("GE-Proton10-32");
+        let official = base.join("Proton - Experimental");
+        let wine_only = base.join("lutris-wine-9");
+        for dir in [&old_ge, &new_ge, &official] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("proton"), "#!/bin/sh\n").unwrap();
+        }
+        std::fs::create_dir_all(wine_only.join("bin")).unwrap();
+        std::fs::write(wine_only.join("bin").join("wine"), "#!/bin/sh\n").unwrap();
+
+        let best =
+            SystemTweaks::select_best_proton_runner(&[wine_only, official, old_ge, new_ge.clone()]);
+        assert_eq!(best.as_ref(), Some(&new_ge));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

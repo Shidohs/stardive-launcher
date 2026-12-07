@@ -86,12 +86,14 @@ impl Default for LauncherConfig {
             .join("Netmarble")
             .join("Netmarble Game")
             .join("STARDIVE");
-        let default_proton = home
-            .join(".local")
-            .join("share")
-            .join("Steam")
-            .join("compatibilitytools.d")
-            .join("GE-Proton11-6-x86_64");
+        let default_proton =
+            crate::tweaks::SystemTweaks::preferred_proton_runner().unwrap_or_else(|| {
+                home.join(".local")
+                    .join("share")
+                    .join("Steam")
+                    .join("compatibilitytools.d")
+                    .join("GE-Proton")
+            });
 
         Self {
             game_dir: default_game_dir,
@@ -156,12 +158,28 @@ impl LauncherConfig {
         Self::load_from_path(&path)
     }
 
+    fn has_valid_runner(path: &std::path::Path) -> bool {
+        path.join("proton").exists()
+            || path.join("files").join("bin").join("wine").exists()
+            || path.join("bin").join("wine").exists()
+    }
+
     pub fn load_from_path(path: &std::path::Path) -> Result<Self> {
         if path.exists() {
             let data = fs::read_to_string(path)
                 .with_context(|| format!("Failed to read config from {:?}", path))?;
             match serde_json::from_str::<LauncherConfig>(&data) {
-                Ok(cfg) => return Ok(cfg),
+                Ok(mut cfg) => {
+                    if !Self::has_valid_runner(&cfg.proton_path) {
+                        if let Some(detected) =
+                            crate::tweaks::SystemTweaks::preferred_proton_runner()
+                        {
+                            cfg.proton_path = detected;
+                            let _ = cfg.save_to_path(path);
+                        }
+                    }
+                    return Ok(cfg);
+                }
                 Err(err) => {
                     let backup_path = path.with_extension("json.bak");
                     if let Err(backup_err) = fs::copy(path, &backup_path) {

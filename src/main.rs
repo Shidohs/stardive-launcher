@@ -1111,6 +1111,18 @@ fn handle_auth_uri_callback(uri: &str) -> Result<()> {
     })
 }
 
+fn configure_webkit_env() {
+    // Evita ventanas negras o en blanco en WebKitGTK bajo NVIDIA, X11 sin DMA-BUF o contenedores.
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+    if std::path::Path::new("/.dockerenv").exists()
+        && std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").is_none()
+    {
+        std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
+    }
+}
+
 fn main() -> Result<()> {
     let args = Cli::parse();
     if let Some(auth_uri) = args.auth_uri.as_deref() {
@@ -1147,6 +1159,7 @@ fn main() -> Result<()> {
     }
 
     // Default: Launch Tauri GUI
+    configure_webkit_env();
     tauri::Builder::default()
         .manage(AppState::new())
         .setup(|app| {
